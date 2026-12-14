@@ -1,4 +1,3 @@
-# from z3 import BitVec, BitVecNumRef, If, Solver, sat, ULT
 from collections import deque
 
 REGISTERS = {
@@ -60,7 +59,7 @@ def calc_ax_val(offset_logic_len: int, setup_len: int, shellcode: bytes, registe
 
     return ax
 
-# maybe not really optimized, but the logic is understandable i guess
+# maybe not really optimized, but the logic is clear
 def calc_mov_stub_len(counter: int, shellcode: bytes) -> int:
     len = 0
     to_change = shellcode[::2] # every even byte
@@ -92,7 +91,7 @@ class VenetianShellcode:
         if self._debug:
             print(message)
 
-    def _gen_setup(self, register: str) -> bytes:
+    def _gen_setup(self, register: str, even_nulled: bool) -> bytes:
         # TODO: rewrite this horrible explanation
         # I suppose I need to explain this
         # I used bytecode directly because keystone is too intelligent and optimizes one thing that holds the entire thing together
@@ -105,15 +104,23 @@ class VenetianShellcode:
 
         setup = b''
 
+        # TEMPORARY SOLUTION!!
+        # IT HAS A CHANCE OF SEGFAULTING
+        if even_nulled:
+            setup += gen_zero_pad('rbp', 'al')
+
         # edge case. i don't wanna accidentaly zero an address.
         if register != 'rbx':
-            setup = b'\xb3\x00' # mov bl, 0
+            setup += b'\xb3\x00' # mov bl, 0
             self._zero_reg = 'bl'
             self._one_reg = 'cl'
         else:
-            setup = b'\xb1\x00' # mov cl, 0
+            setup += b'\xb1\x00' # mov cl, 0
             self._zero_reg = 'cl'
             self._one_reg = 'bl'
+
+        self._debug_print(f'ZERO REG: {self._zero_reg}')
+        self._debug_print(f'ONE REG:  {self._one_reg}')
 
         zero_pad     = gen_zero_pad(register if register != 'rsp' else 'rbp', self._zero_reg)
         zero_pad_rax = gen_zero_pad('rax', self._zero_reg)
@@ -181,10 +188,12 @@ class VenetianShellcode:
         while queue:
             current, commands = queue.popleft()
 
+            self._debug_print(f'   CURRENT: {current[0:2]}, TARGET: {target}')
             if current[0:2] == target:
                 bytecode = b''
                 for opcode in commands:
                     bytecode += opcode
+                self._debug_print(f'    **BYTECODE: {bytecode}**')
                 return bytecode
 
             if len(commands) >= steps_count:
@@ -207,39 +216,52 @@ class VenetianShellcode:
 
     def _gen_add_stub(self, register_least: int, offset: int, limit: int, setup_len: int, shellcode: bytes) -> bytes:
         init_ax = register_least+offset
-        self._debug_print('OFFSET STUB GENERATION')
 
-        for step in range(1, limit+1):
+        for step in range(limit+1):
             target_ax = calc_ax_val(step*2, setup_len, shellcode, register_least)
             delta_al = ((target_ax & 0xFF) - (init_ax & 0xFF)) & 0xFF
             delta_ah = ((target_ax >> 8) - (init_ax >> 8)) & 0xFF
 
-            self._debug_print(f'    STEP COUNT: {step}')
-            self._debug_print(f'     INIT_AX:   {hex(init_ax)}')
-            self._debug_print(f'     TARGET_AX: {hex(target_ax)}')
-            self._debug_print(f'     BFS_DELTA: {hex((delta_ah << 8) | delta_al)}')
+            self._debug_print(f' STEP COUNT: {step}')
+            self._debug_print(f'  INIT_AX:   {hex(init_ax)}')
+            self._debug_print(f'  TARGET_AX: {hex(target_ax)}')
+            self._debug_print(f'  BFS_DELTA: {hex((delta_ah << 8) | delta_al)}')
 
             res = self._gen_offset_logic((delta_al, delta_ah), step)
 
-            if res:
+            # it can return b'', so "!= None" is crucial
+            if res != None:
                 return res
 
         raise VenetianException(f"Whoops! it looks like I couldn't make it into add_stub_limit ({limit})")
 
-    # TODO: shellcode can be both even-nulled as well as odd-nulled. need to remember that
-    def encode(self, shellcode: bytes, register: str = 'rax', register_least: int = 0, offset: int = 0, add_stub_limit: int = 30, debug: bool = False):
-        if register.lower() not in REGISTERS:
+    def encode(self, shellcode: bytes, register: str = 'rax', even_nulled: bool = False, register_least: int = 0, offset: int = 0, add_stub_limit: int = 15, debug: bool = False):
+        """
+        encodes your shellcode into a venetian one
+        @param shellcode: bytes of shellcode that needs to be encoded
+        @param register: the register that contains the shellcode pointer. supported registers: rax, rcx, rdx, rbx, rbp, rsi, rdi (default=rax)
+        @param even_nulled: if set, every even byte will be nulled instead of every odd. ODD: `FF 00 FF 00 ...`, EVEN: `00 FF 00 FF ...`. (index starts at 0, default=False)
+        @param register_least: least significant byte of address stored in `register` (default=0)
+        @param offset: the offset. calculated by this formula: actual_address - register_address (default=0)
+        @param add_stub_limit: limit of add stub (default=15)
+        @param debug: prints debug messages (default=False)
+        @return: encoded shellcode ;3
+        """
+        if register.lower() not in REGISTERS and not register.lower() == 'rsp':
             raise VenetianException(f"register {register} is not valid or cannot be used")
         if offset > 0xFFF:
             # TODO: uhm...
-            print("heyo! just wanted to say that big offsets MAY NOT WORK, and DONT expect me to do some kind of black magic! I'm just a small little python library, I'm not an all-powerful baing and my author is BAD at programing... like.... exceptionally bad. haven't seen a worse developer in my life lmao")
+            print("heyo! just wanted to say that big offsets MAY NOT WORK, and DONT expect me to do some kind of black magic! I'm just a small little python library, I'm not an all-powerful being and my author is BAD at programing... like.... exceptionally bad. haven't seen a worse developer in my life lmao")
 
         self._debug = debug
 
         register_least &= 0xFFFF
 
-        setup    = self._gen_setup(register.lower())
+        self._debug_print("SETUP GENERATION")
+        setup    = self._gen_setup(register.lower(), even_nulled)
+        self._debug_print("ADD STUB GENERATION")
         add_stub = self._gen_add_stub(register_least, offset, add_stub_limit, len(setup), shellcode)
+        self._debug_print("MOV STUB GENERATION")
         mov_stub = self._gen_mov_stub((register_least+len(setup+add_stub)) & 0xFF, shellcode)
 
         last_part = bytearray()
@@ -251,24 +273,8 @@ class VenetianShellcode:
 
         payload = setup + add_stub + mov_stub + last_part
 
-        for byte in payload[1::2]:
+        for idx, byte in enumerate(payload[0 if even_nulled else 1::2]):
             if byte != 0x00:
-                raise VenetianException("Something's gone wrong!")
+                raise VenetianException(f"{hex(idx)} byte should be zero, but it's not! This is a bug, you should report it.")
 
         return payload
-
-    # needs more consideration. ill uncomment it when im ready
-#     def encode_stager(self, register: str = 'rax', register_least: int = 0, offset: int = 0, add_stub_limit: int = 30) -> bytes:
-#         # TODO: do that thing properly
-#         stager = bytes(asm('''
-#                 /* rax points to (sometimes) last byte */
-#                 /* I can use it to read() to it        */
-#             xor rdi, rdi        /* first arg = 0               */
-#             mov rsi, rax        /* second arg = pointer        */
-#             mov rdx, 0xff000000 /* third arg = a large integer */
-#             xor rax, rax        /* rax = sys_read              */
-#             syscall             /* read(0, address, large_num) */
-#             nop
-#         '''))
-#
-#         return self.encode(stager, register, register_least, offset, add_stub_limit)

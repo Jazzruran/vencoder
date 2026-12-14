@@ -1,2 +1,5 @@
+vencoder.egg-info
 __pycache__
 temp.py
+.venv
+dist

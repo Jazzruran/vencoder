@@ -1,7 +1,5 @@
-# TODO: REORDER EVERYTHING!
-
-from pwn import asm #, context, gdb, process
-from z3 import BitVec, BitVecNumRef, If, Solver, sat
+# from z3 import BitVec, BitVecNumRef, If, Solver, sat, ULT
+from collections import deque
 
 REGISTERS = {
     'rax': 0,
@@ -14,10 +12,6 @@ REGISTERS = {
     'rdi': 7,
 }
 
-# we can't do `add byte ptr [rsp], xx`
-ZERO_RM = REGISTERS.copy()
-del ZERO_RM['rsp']
-
 ZERO_REG = {
     'al': 0,
     'cl': 1,
@@ -29,6 +23,11 @@ ZERO_REG = {
     'bh': 7,
 }
 
+# we can't do `add byte ptr [rsp], xx`
+ZERO_RM = REGISTERS.copy()
+del ZERO_RM['rsp']
+
+# example out: `mov byte ptr [rax+0x0], bl`
 def gen_zero_pad(rm: str = 'rax', reg: str = 'bl') -> bytes:
     if rm not in ZERO_RM:
         raise VenetianException(f'cannot generate padding with {rm} as R/M')
@@ -39,6 +38,7 @@ def gen_zero_pad(rm: str = 'rax', reg: str = 'bl') -> bytes:
 
     return bytes([0x00, byte, 0x00])
 
+# example out: `add al, bl`
 def gen_add_opcode(rm: str, reg: str) -> bytes:
     if rm not in ZERO_REG:
         raise VenetianException(f'cannot generate add R/M, REG with {rm} as R/M')
@@ -49,10 +49,21 @@ def gen_add_opcode(rm: str, reg: str) -> bytes:
 
     return bytes([0x00, byte]) # don't forget about that little-endian thing
 
+def calc_ax_val(offset_logic_len: int, setup_len: int, shellcode: bytes, register_least: int) -> int:
+    init_len = setup_len + offset_logic_len
+    counter = (register_least + init_len) & 0xFF
+
+    mov_len = calc_mov_stub_len(counter, shellcode)
+    ax = register_least + init_len + mov_len
+    if ax > 0xffff:
+        raise VenetianException(f"whoopsie, I can't create this shellcode because I need to set ax = {ax} which is impossible (technically possible)")
+
+    return ax
+
 # maybe not really optimized, but the logic is understandable i guess
 def calc_mov_stub_len(counter: int, shellcode: bytes) -> int:
     len = 0
-    to_change = shellcode[::2]
+    to_change = shellcode[::2] # every even byte
     for byte in to_change:
         if byte == 0x00:
             counter += 2
@@ -67,7 +78,6 @@ def calc_mov_stub_len(counter: int, shellcode: bytes) -> int:
 
     return len
 
-# TODO: do i need to do something with it or not?
 class VenetianException(Exception):
     pass
 
@@ -76,31 +86,11 @@ class VenetianShellcode:
         self._zero_reg: str
         self._zero_pad: bytes
         self._one_reg: str
+        self._debug: bool = False
 
-    def _gen_mov_stub(self, counter: int, shellcode: bytes) -> bytes:
-        mov_stub = b''
-        to_change = shellcode[::2] # every even byte
-        for byte in to_change:
-            if byte == 0x00:
-                counter += 2
-                part = b'\x00\xd0' # add al, dl
-            else:
-                # add byte ptr [rax], bl
-                # mov byte ptr [rax], BYTE
-                # add al, dl
-                part =  self._zero_pad
-                part += bytes([0xc6, 0x00, byte])
-                part += b'\x00\xd0'
-                counter += 2
-
-            # check overflow
-            if counter & 0x100:
-                part += b'\x00\xcc' if self._one_reg == 'cl' else b'\x00\xdc' # add ah, cl OR add ah, bl
-                counter = counter & 0xff
-
-            mov_stub += part
-
-        return mov_stub
+    def _debug_print(self, message: str):
+        if self._debug:
+            print(message)
 
     def _gen_setup(self, register: str) -> bytes:
         # TODO: rewrite this horrible explanation
@@ -142,7 +132,7 @@ class VenetianShellcode:
         # zeroes some registers for usage in the next step
         setup += zero_pad_rax
         setup += b'\xb2\x00' # mov dl, 0
-        setup += b'\xb6\x00' # mov bh, 0
+        setup += b'\xb7\x00' # mov bh, 0
 
         # puts that address (finally)
         setup += b'\x58'     # pop rax (so rax points to that memory)
@@ -155,130 +145,110 @@ class VenetianShellcode:
 
         return setup
 
-    def _calc_ax_val(self, offset_logic_len: int, setup_len: int, shellcode: bytes, register_least: int, offset: int) -> int:
-        init_len = setup_len + offset_logic_len
-        counter = register_least + offset + init_len + 1
+    def _gen_mov_stub(self, counter: int, shellcode: bytes) -> bytes:
+        mov_stub = b''
+        to_change = shellcode[::2] # every even byte
+        for byte in to_change:
+            if byte == 0x00: # we don't need to change byte if it's already zero
+                counter += 2
+                part = b'\x00\xd0' # add al, dl
+            else:
+                # add byte ptr [rax], bl
+                # mov byte ptr [rax], BYTE
+                # add al, dl
+                part =  self._zero_pad
+                part += bytes([0xc6, 0x00, byte])
+                part += b'\x00\xd0'
+                counter += 2
 
-        mov_len = calc_mov_stub_len(counter, shellcode)
-        ax = init_len + mov_len
-        if ax > 0xffff:
-            raise VenetianException(f"whoopsie, I can't create this shellcode because I need to set rax = {ax} which is impossible (technically possible)")
+            # check overflow
+            if counter & 0x100:
+                part += b'\x00\xcc' if self._one_reg == 'cl' else b'\x00\xdc' # add ah, cl OR add ah, bl
+                counter = counter & 0xff
 
-        return ax
+            mov_stub += part
 
-    # slow... but it's the easiest way i think
-    # maybe i need to add more comments
-    def _gen_offset_logic(self, init_regs: dict, target_regs: dict, steps_count: int) -> bytes | None:
-        reg_names = ['al', 'bl', 'cl', 'dl', 'ah', 'bh']
-        ah_idx = reg_names.index('ah')
+        return mov_stub
 
-        s = Solver()
+    def _gen_offset_logic(self, target: tuple[int, int], steps_count: int) -> bytes | None:
+        # i hate when i have warnings in my ide
+        start: tuple[int, int, int] = (0, 0, 0)
+        queue: deque[tuple[tuple[int, int, int], list[bytes]]] = deque([(start, [])])
+        visited: set[tuple[int, int, int]] = {start}
 
-        regs = [
-            [BitVec(f'{name}_{t}', 8) for name in reg_names]
-            for t in range(steps_count + 1)
-        ]
+        # simple BFS search
+        # faster than z3 :)
+        while queue:
+            current, commands = queue.popleft()
 
-        dst_ops = [ BitVec(f'dst_{x}', 3) for x in range(steps_count) ]
-        src_ops = [ BitVec(f'src_{x}', 3) for x in range(steps_count) ]
+            if current[0:2] == target:
+                bytecode = b''
+                for opcode in commands:
+                    bytecode += opcode
+                return bytecode
 
-        # init registers
-        for idx, name in enumerate(reg_names):
-            s.add(regs[0][idx] == init_regs[name])
+            if len(commands) >= steps_count:
+                continue
 
-        for t in range(steps_count):
-            dst = dst_ops[t]
-            src = src_ops[t]
+            next_steps = [
+                (gen_add_opcode('bh', self._one_reg), (current[0], current[1], (current[2]+1 & 0xFF))),
+                (gen_add_opcode('bh', 'dl'),          (current[0], current[1], (current[2]+2 & 0xFF))),
+                (gen_add_opcode('bh', 'bh'),          (current[0], current[1], (current[2]*2 & 0xFF))),
+                (gen_add_opcode('al', 'bh'),          ((current[0] + current[2]) & 0xFF, current[1], current[2])),
+                (gen_add_opcode('ah', 'bh'),          (current[0], (current[1] + current[2]) & 0xFF, current[2])),
+            ]
 
-            s.add(src != ah_idx)
+            for opcode, next_state in next_steps:
+                if next_state not in visited:
+                    visited.add(next_state)
+                    queue.append((next_state, commands + [opcode]))
 
-            src_val = regs[t][0]
-            for i in range(1, len(reg_names)-1):
-                src_val = If(src == i, regs[t][i], src_val)
+        return None
 
-            for i in range(len(reg_names)-1):
-                next_val = If(dst == i, regs[t][i] + src_val, regs[t][i])
-                s.add(regs[t + 1][i] == next_val)
-
-        # solution condition
-        checked_regs = ['al', 'bl', 'cl', 'dl', 'ah']
-        for name in checked_regs:
-            idx = reg_names.index(name)
-            s.add(regs[steps_count][idx] == target_regs[name])
-
-        # check solution and build a shellcode
-        if s.check() == sat:
-            model = s.model()
-            bytecode = b''
-            for t in range(steps_count):
-                dst_val = model[dst_ops[t]]
-                src_val = model[src_ops[t]]
-                assert isinstance(dst_val, BitVecNumRef)
-                assert isinstance(src_val, BitVecNumRef)
-
-                dst_i = dst_val.as_long()
-                src_i = src_val.as_long()
-                print(src_i)
-                bytecode +=  gen_add_opcode(reg_names[dst_i], reg_names[src_i])
-            return bytecode
-        else:
-            return None
-
-    # looks..... bad. rewrite it
     def _gen_add_stub(self, register_least: int, offset: int, limit: int, setup_len: int, shellcode: bytes) -> bytes:
-        for i in range(1, limit+1):
-            ax = self._calc_ax_val(i*2, setup_len, shellcode, register_least, offset)
+        init_ax = register_least+offset
+        self._debug_print('OFFSET STUB GENERATION')
 
-            delta_ah = (ax >> 8) - (register_least >> 8)
-            al       = (ax & 0xff)
+        for step in range(1, limit+1):
+            target_ax = calc_ax_val(step*2, setup_len, shellcode, register_least)
+            delta_al = ((target_ax & 0xFF) - (init_ax & 0xFF)) & 0xFF
+            delta_ah = ((target_ax >> 8) - (init_ax >> 8)) & 0xFF
 
-            init = {
-                'al': register_least & 0xff, # takes first byte
-                'ah': register_least >> 8,   # takes second byte
-                self._zero_reg: 0,
-                self._one_reg: 1,
-                'dl': 2,
-                'bh': 0, # z3 also need some "personal space"
-            }
-            target = {
-                'al': al,
-                'ah': delta_ah,
-                self._zero_reg: 0,
-                self._one_reg: 1,
-                'dl': 2,
-            }
+            self._debug_print(f'    STEP COUNT: {step}')
+            self._debug_print(f'     INIT_AX:   {hex(init_ax)}')
+            self._debug_print(f'     TARGET_AX: {hex(target_ax)}')
+            self._debug_print(f'     BFS_DELTA: {hex((delta_ah << 8) | delta_al)}')
 
-            res = self._gen_offset_logic(init, target, i)
+            res = self._gen_offset_logic((delta_al, delta_ah), step)
 
             if res:
-                print(hex(ax))
                 return res
 
         raise VenetianException(f"Whoops! it looks like I couldn't make it into add_stub_limit ({limit})")
 
     # TODO: shellcode can be both even-nulled as well as odd-nulled. need to remember that
-    def encode(self, shellcode: bytes, register: str = 'rax', register_least: int = 0, offset: int = 0, add_stub_limit: int = 30):
+    def encode(self, shellcode: bytes, register: str = 'rax', register_least: int = 0, offset: int = 0, add_stub_limit: int = 30, debug: bool = False):
         if register.lower() not in REGISTERS:
             raise VenetianException(f"register {register} is not valid or cannot be used")
         if offset > 0xFFF:
             # TODO: uhm...
             print("heyo! just wanted to say that big offsets MAY NOT WORK, and DONT expect me to do some kind of black magic! I'm just a small little python library, I'm not an all-powerful baing and my author is BAD at programing... like.... exceptionally bad. haven't seen a worse developer in my life lmao")
 
+        self._debug = debug
+
         register_least &= 0xFFFF
 
         setup    = self._gen_setup(register.lower())
         add_stub = self._gen_add_stub(register_least, offset, add_stub_limit, len(setup), shellcode)
-        mov_stub = self._gen_mov_stub(len(setup+add_stub), shellcode)
+        mov_stub = self._gen_mov_stub((register_least+len(setup+add_stub)) & 0xFF, shellcode)
 
         last_part = bytearray()
-        print(last_part)
         for i in range(len(shellcode)):
             if i % 2:
                 last_part.append(shellcode[i])
             else:
                 last_part.append(0x00)
 
-        print(last_part)
         payload = setup + add_stub + mov_stub + last_part
 
         for byte in payload[1::2]:

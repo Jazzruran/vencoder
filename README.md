@@ -3,6 +3,22 @@
 Vencoder is a simple python library which can transform any amd64 shellcode into
 venetian (unicode).
 
+# Installation
+
+```sh
+pip install vencoder
+```
+
+> no dependencies
+
+or dev version:
+
+```sh
+git clone git@github.com:Jazzruran/vencoder.git
+cd vencoder
+pip install -e .
+```
+
 # Requirments
 
 1. the page that contains the shellcode must be writeable,

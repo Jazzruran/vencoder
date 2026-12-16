@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 from collections import deque
 
 REGISTERS = {
@@ -33,7 +35,7 @@ def gen_zero_pad(rm: str = 'rax', reg: str = 'bl') -> bytes:
     elif reg not in ZERO_REG:
         raise VenetianException(f'cannot generate padding with {reg} as REG')
 
-    byte = 1 << 6 | ZERO_REG[reg] << 3 | ZERO_RM[rm]
+    byte = 1 << 6 | ZERO_REG[reg] << 3 | REGISTERS[rm]
 
     return bytes([0x00, byte, 0x00])
 
@@ -55,7 +57,7 @@ def calc_ax_val(offset_logic_len: int, setup_len: int, shellcode: bytes, registe
     mov_len = calc_mov_stub_len(counter, shellcode)
     ax = register_least + init_len + mov_len
     if ax > 0xffff:
-        raise VenetianException(f"whoopsie, I can't create this shellcode because I need to set ax = {ax} which is impossible (technically possible)")
+        raise VenetianException(f"I can't create this shellcode because I need to set ax = {ax} which is impossible (technically possible)")
 
     return ax
 
@@ -91,7 +93,7 @@ class VenetianShellcode:
         if self._debug:
             print(message)
 
-    def _gen_setup(self, register: str, even_nulled: bool) -> bytes:
+    def _gen_setup(self, register: str, even_nulled: tuple[str, str] | None, padding: int) -> bytes:
         # TODO: rewrite this horrible explanation
         # I suppose I need to explain this
         # I used bytecode directly because keystone is too intelligent and optimizes one thing that holds the entire thing together
@@ -107,7 +109,10 @@ class VenetianShellcode:
         # TEMPORARY SOLUTION!!
         # IT HAS A CHANCE OF SEGFAULTING
         if even_nulled:
-            setup += gen_zero_pad('rbp', 'al')
+            setup += b'\x00\xff'*(padding//2) # add bh, bh
+            setup += gen_zero_pad(even_nulled[0], even_nulled[1])
+        else:
+            setup += b'\x04\x00'*(padding//2) # add al, 0
 
         # edge case. i don't wanna accidentaly zero an address.
         if register != 'rbx':
@@ -235,30 +240,38 @@ class VenetianShellcode:
 
         raise VenetianException(f"Whoops! it looks like I couldn't make it into add_stub_limit ({limit})")
 
-    def encode(self, shellcode: bytes, register: str = 'rax', even_nulled: bool = False, register_least: int = 0, offset: int = 0, add_stub_limit: int = 15, debug: bool = False):
+    def encode(self, shellcode: bytes, register: str = 'rax', register_least: int = 0, offset: int = 0, even_nulled: tuple[str, str] | None = None, padding: int = 0, add_stub_limit: int = 15, debug: bool = False):
         """
         encodes your shellcode into a venetian one
         @param shellcode: bytes of shellcode that needs to be encoded
         @param register: the register that contains the shellcode pointer. supported registers: rax, rcx, rdx, rbx, rbp, rsi, rdi (default=rax)
-        @param even_nulled: if set, every even byte will be nulled instead of every odd. ODD: `FF 00 FF 00 ...`, EVEN: `00 FF 00 FF ...`. (index starts at 0, default=False)
         @param register_least: least significant byte of address stored in `register` (default=0)
-        @param offset: the offset. calculated by this formula: actual_address - register_address (default=0)
+        @param offset: the offset. calculated by this formula: register_address - actual_address (default=0)
+        @param even_nulled: if set, every even byte will be nulled instead of every odd. ODD: `FF 00 FF 00 ...`, EVEN: `00 FF 00 FF ...`. Example: `even_nulled=('rax', 'bl')`. First element should be register that has a valid, writable address, and the second is 1-byte register that will be written upon that address (typically ('rbp', '[ANYTHING]') should work just fine) (default=None)
+        @param padding: count of bytes to prepend to the actual shellcode, must be divisible by 2 (to prevent UB). offset, if presented, should point at the start of the padding, not the shellcode. (default=0)
         @param add_stub_limit: limit of add stub (default=15)
         @param debug: prints debug messages (default=False)
-        @return: encoded shellcode ;3
+        @return: encoded shellcode ;3 (with zeroes)
         """
-        if register.lower() not in REGISTERS and not register.lower() == 'rsp':
-            raise VenetianException(f"register {register} is not valid or cannot be used")
+        if register.lower() not in REGISTERS:
+            raise VenetianException(f"register {register.lower()} is not valid or cannot be used (allowed registers: rax, rcx, rdx, rbx, rsp, rbp, rsi, rdi)")
+        if even_nulled != None:
+            if even_nulled[0].lower() not in ZERO_RM:
+                raise VenetianException(f"register {even_nulled[0].lower()} is not valid or cannot be used for first null pad (allowed registers: rax, rcx, rdx, rbx, rbp, rsi, rdi)")
+            if even_nulled[1].lower() not in ZERO_REG:
+                raise VenetianException(f"register {even_nulled[1].lower()} is not valid or cannot be used for first null pad (allowed registers: al, cl, dl, bl, ah, ch, dh, bh)")
+        if padding % 2:
+            raise VenetianException("padding must be divisible by 2")
+
         if offset > 0xFFF:
-            # TODO: uhm...
-            print("heyo! just wanted to say that big offsets MAY NOT WORK, and DONT expect me to do some kind of black magic! I'm just a small little python library, I'm not an all-powerful being and my author is BAD at programing... like.... exceptionally bad. haven't seen a worse developer in my life lmao")
+            print("hey! just wanted to say that big offsets MAY NOT WORK. the register's address and an actual one must share the same 6 upper bytes")
 
         self._debug = debug
 
         register_least &= 0xFFFF
 
         self._debug_print("SETUP GENERATION")
-        setup    = self._gen_setup(register.lower(), even_nulled)
+        setup    = self._gen_setup(register.lower(), even_nulled, padding)
         self._debug_print("ADD STUB GENERATION")
         add_stub = self._gen_add_stub(register_least, offset, add_stub_limit, len(setup), shellcode)
         self._debug_print("MOV STUB GENERATION")

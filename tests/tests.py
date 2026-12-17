@@ -2,7 +2,6 @@ from __future__ import annotations
 import unittest
 
 from pwn import asm, context
-from pwn.toplevel import debug
 from unicorn import (
     UC_ARCH_X86,
     UC_HOOK_MEM_INVALID,

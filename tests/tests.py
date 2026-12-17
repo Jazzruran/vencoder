@@ -2,6 +2,7 @@ from __future__ import annotations
 import unittest
 
 from pwn import asm, context
+from pwn.toplevel import debug
 from unicorn import (
     UC_ARCH_X86,
     UC_HOOK_MEM_INVALID,
@@ -24,6 +25,7 @@ from unicorn.x86_const import (
 )
 
 from vencoder import VenetianShellcode
+from vencoder.vencoder import VenetianException
 
 context.arch='amd64'
 
@@ -79,12 +81,12 @@ class Tests(unittest.TestCase):
         assert mu.reg_read(UC_X86_REG_RCX) == 0x1
 
     def test_small_negative_offset(self):
-        shellcode = VenetianShellcode().encode(TYPICALL_SHELLCODE, register_least=0, offset=-0x3B9)
+        shellcode = VenetianShellcode().encode(TYPICALL_SHELLCODE, register_least=0xF000, offset=-0x3B9)
         mu = run_asm(shellcode, {UC_X86_REG_RAX: CODE_ADDR}, code_offset=0x3B9, hook=True)
         assert mu.reg_read(UC_X86_REG_RCX) == 0xdeadbeefcafebabe
 
     def test_small_positive_offset(self):
-        shellcode = VenetianShellcode().encode(TYPICALL_SHELLCODE, register_least=0x3B9, offset=0x3B9)
+        shellcode = VenetianShellcode().encode(TYPICALL_SHELLCODE, register_least=0xF3B9, offset=0x3B9)
         mu = run_asm(shellcode, {UC_X86_REG_RAX: CODE_ADDR+0x3B9}, hook=True)
         assert mu.reg_read(UC_X86_REG_RCX) == 0xdeadbeefcafebabe
 
@@ -117,7 +119,7 @@ class Tests(unittest.TestCase):
         assert mu.reg_read(UC_X86_REG_RCX) == 0xdeadbeefcafebabe
 
     def test_on_stack(self):
-        shellcode = VenetianShellcode().encode(TYPICALL_SHELLCODE, register='rsp', register_least=0x18)
+        shellcode = VenetianShellcode().encode(TYPICALL_SHELLCODE, register='rsp', register_least=0xf018)
         mu = run_asm(shellcode, {UC_X86_REG_RSP: CODE_ADDR+0x18, UC_X86_REG_RBP: CODE_ADDR+0x18}, code_offset=0x18, hook=True) # +18 to avoid segfault
         assert mu.reg_read(UC_X86_REG_RCX) == 0xdeadbeefcafebabe
 
@@ -128,9 +130,39 @@ class Tests(unittest.TestCase):
 
     def test_readme_advanced(self):
         # straight from the readme
-        shellcode = VenetianShellcode().encode(TYPICALL_SHELLCODE, register='rbx', register_least=0x308, offset=0xb78, padding=0x50)
+        shellcode = VenetianShellcode().encode(TYPICALL_SHELLCODE, register='rbx', register_least=0xf308, offset=0xb78, padding=0x50)
         mu = run_asm(shellcode, {UC_X86_REG_RBX: 0x00007ffff7fbf308}, code_offset=0x790, code_addr=0x00007ffff7fbe000, hook=True)
         assert mu.reg_read(UC_X86_REG_RCX) == 0xdeadbeefcafebabe
+
+    def test_ax_exception_positive_offset(self):
+        for i in range(0x10000, 0x10000000, 0x10000):
+            try:
+                VenetianShellcode().encode(TYPICALL_SHELLCODE, offset=i)
+                assert False
+            except VenetianException:
+                assert True
+
+    def test_ax_exception_negative_offset(self):
+        for i in range(-0x10000, -0x10000000, -0x10000):
+            try:
+                VenetianShellcode().encode(TYPICALL_SHELLCODE, offset=i)
+                assert False
+            except VenetianException:
+                assert True
+
+#     def test_ax_no_exception_least(self):
+#         for i in range(-0xFFFF, 0x10000, 0x1000):
+#             try:
+#                 VenetianShellcode().encode(TYPICALL_SHELLCODE, register_least=i)
+#             except VenetianException:
+#                 assert False
+#
+#     def test_ax_no_exception_offset(self):
+#         for i in range(0, 0xFF00, 0x1000):
+#             try:
+#                 VenetianShellcode().encode(TYPICALL_SHELLCODE, offset=i)
+#             except VenetianException:
+#                 assert False
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -56,8 +56,8 @@ def calc_ax_val(offset_logic_len: int, setup_len: int, shellcode: bytes, registe
 
     mov_len = calc_mov_stub_len(counter, shellcode)
     ax = register_least + init_len + mov_len
-    if ax > 0xffff:
-        raise VenetianException(f"I can't create this shellcode because I need to set ax = {ax} which is impossible (technically possible)")
+    # if ax > 0xffff:
+    #     raise VenetianException(f"I can't create this shellcode because I need to set ax = {ax} which is impossible (technically possible)")
 
     return ax
 
@@ -94,20 +94,16 @@ class VenetianShellcode:
             print(message)
 
     def _gen_setup(self, register: str, even_nulled: tuple[str, str] | None, padding: int) -> bytes:
-        # TODO: rewrite this horrible explanation
-        # I suppose I need to explain this
         # I used bytecode directly because keystone is too intelligent and optimizes one thing that holds the entire thing together
         #
         # Shortly, this setup's execution should consistently output something like this:
         # rax = address
         # rbx = 0x????????????00[00/01] (depends on where the address was contained)
-        # rcx = 0x????????????00[01/00]
-        # rdx = 0x????????????0002
+        # rcx = 0x??????????????[01/00]
+        # rdx = 0x??????????????02
 
         setup = b''
 
-        # TEMPORARY SOLUTION!!
-        # IT HAS A CHANCE OF SEGFAULTING
         if even_nulled:
             setup += b'\x00\xff'*(padding//2) # add bh, bh
             setup += gen_zero_pad(even_nulled[0], even_nulled[1])
@@ -193,7 +189,7 @@ class VenetianShellcode:
         while queue:
             current, commands = queue.popleft()
 
-            self._debug_print(f'   CURRENT: {current[0:2]}, TARGET: {target}')
+            # self._debug_print(f'   CURRENT: {current[0:2]}, TARGET: {target}')
             if current[0:2] == target:
                 bytecode = b''
                 for opcode in commands:
@@ -224,6 +220,14 @@ class VenetianShellcode:
 
         for step in range(limit+1):
             target_ax = calc_ax_val(step*2, setup_len, shellcode, register_least)
+
+            if abs(target_ax) + abs(offset) > 0xFFFF:
+                raise VenetianException(
+                    f"delta is out of reach: |target_ax|+|offset|="
+                    f"{hex(abs(target_ax) + abs(offset))} > 0xFFFF "
+                    f"(target_ax={hex(target_ax)}, offset={hex(offset)})"
+                )
+
             delta_al = ((target_ax & 0xFF) - (init_ax & 0xFF)) & 0xFF
             delta_ah = ((target_ax >> 8) - (init_ax >> 8)) & 0xFF
 
@@ -262,9 +266,6 @@ class VenetianShellcode:
                 raise VenetianException(f"register {even_nulled[1].lower()} is not valid or cannot be used for first null pad (allowed registers: al, cl, dl, bl, ah, ch, dh, bh)")
         if padding % 2:
             raise VenetianException("padding must be divisible by 2")
-
-        if offset > 0xFFF:
-            print("hey! just wanted to say that big offsets MAY NOT WORK. the register's address and an actual one must share the same 6 upper bytes")
 
         self._debug = debug
 
